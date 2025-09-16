@@ -1,176 +1,94 @@
-use std::cmp::Ordering;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::collections::HashMap;
-use std::time::Instant;
-
-use crate::types::{Action, ActionKind, Order, StorageLocation};
-
-/// Internal representation of an order tracked inside the kitchen.
-struct StoredOrder {
-    order: Order,
-    remaining: f64,
-    last_update: Instant,
-    location: StorageLocation,
-}
-
-impl StoredOrder {
-    fn new(order: Order, now: Instant) -> Self {
-        let remaining = 0f64.max(order.freshness as f64);
-        Self {
-            order,
-            remaining,
-            last_update: now,
-            location: StorageLocation::Shelf, 
-        }
-    }
-
-    fn ideal_location(&self) -> StorageLocation {
-        self.order.temp.ideal_storage()
-    }
-
-    fn decay_rate(&self) -> f64 {
-        if self.location == self.ideal_location() {
-            1.0
-        } else {
-            2.0
-        }
-    }
-
-    fn update_remaining(&mut self, now: Instant) {
-        let elapsed = now
-            .saturating_duration_since(self.last_update)
-            .as_secs_f64();
-        if elapsed > 0.0 {
-            self.remaining -= elapsed * self.decay_rate();
-            if self.remaining < 0.0 {
-                self.remaining = 0.0;
-            }
-            self.last_update = now;
-        }
-    }
-
-    fn set_location(&mut self, location: StorageLocation, now: Instant) {
-        self.update_remaining(now);
-        self.location = location;
-        self.last_update = now;
-    }
-
-    fn shelf_score(&self) -> f64 {
-        // Small price bump so that zero-priced items still compete on remaining freshness.
-        let price_weight = self.order.price + 1.0;
-        (self.remaining.max(0.0)) / price_weight
-    }
-
-    fn is_expired(&self) -> bool {
-        self.remaining <= 0.0
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ShelfEntry {
-    score: f64,
-    seq: u64,
-    id: String,
-}
-
-impl PartialEq for ShelfEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.seq == other.seq
-    }
-}
-
-impl Eq for ShelfEntry {}
-
-impl PartialOrd for ShelfEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ShelfEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self
-            .score
-            .partial_cmp(&other.score)
-            .unwrap_or(Ordering::Equal)
-        {
-            Ordering::Equal => match self.seq.cmp(&other.seq) {
-                Ordering::Equal => self.id.cmp(&other.id),
-                ord => ord,
-            },
-            ord => ord,
-        }
-    }
-}
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime};
+use rand::Rng;
+use crate::client::{Action, Order, PLACE, MOVE, PICKUP, DISCARD, HOT, COLD, ROOM, HEATER, COOLER, SHELF};
 
 pub struct Kitchen {
-    orders: HashMap<String, StoredOrder>,
     heater: Vec<String>,
-    cooler: Vec<String>,
+    cooler: Vec<String>, 
     shelf: Vec<String>,
-    // Tracks shelf eviction priority; worst score bubbles to the top.
-    shelf_priorities: BinaryHeap<Reverse<ShelfEntry>>,
-    sequence: u64,
+    orders: HashMap<String, StoredOrder>,
     actions: Vec<Action>,
+}
+
+struct StoredOrder {
+    order: Order,
+    placed_at: SystemTime,
+    location: String,
 }
 
 impl Kitchen {
     pub fn new() -> Self {
         Self {
+            heater: Vec::with_capacity(6),
+            cooler: Vec::with_capacity(6),
+            shelf: Vec::with_capacity(12),
             orders: HashMap::new(),
-            heater: Vec::with_capacity(StorageLocation::Heater.capacity()),
-            cooler: Vec::with_capacity(StorageLocation::Cooler.capacity()),
-            shelf: Vec::with_capacity(StorageLocation::Shelf.capacity()),
-            shelf_priorities: BinaryHeap::new(),
-            sequence: 0,
             actions: Vec::new(),
         }
     }
 
     pub fn place_order(&mut self, order: Order) {
-        let now = Instant::now();
-        let stored = StoredOrder::new(order, now);
-        let ideal = stored.ideal_location();
+        let placed_at = SystemTime::now();
+        let order_id = order.id.clone();
+        
+        // Try ideal storage first
+        let target = match order.temp.as_str() {
+            HOT if self.heater.len() < 6 => {
+                self.heater.push(order_id.clone());
+                HEATER
+            },
+            COLD if self.cooler.len() < 6 => {
+                self.cooler.push(order_id.clone());
+                COOLER
+            },
+            _ if self.shelf.len() < 12 => {
+                self.shelf.push(order_id.clone());
+                SHELF
+            },
+            _ => {
+                // Try moving from shelf to make room
+                if self.try_move_from_shelf() && self.shelf.len() < 12 {
+                    self.shelf.push(order_id.clone());
+                    SHELF
+                } else {
+                    // Discard worst from shelf
+                    self.discard_worst_from_shelf();
+                    self.shelf.push(order_id.clone());
+                    SHELF
+                }
+            }
+        };
 
-        if self.has_capacity(ideal) {
-            self.insert_new_order(stored, ideal, now);
-            return;
-        }
-
-        // Ideal location is full. Try the shelf before discarding.
-        if self.has_capacity(StorageLocation::Shelf) {
-            self.insert_new_order(stored, StorageLocation::Shelf, now);
-            return;
-        }
-
-        if self.try_move_from_shelf(now) && self.has_capacity(StorageLocation::Shelf) {
-            self.insert_new_order(stored, StorageLocation::Shelf, now);
-            return;
-        }
-
-        // No room anywhere, discard worst shelf order and place the newcomer on the shelf.
-        self.discard_worst(now);
-        self.insert_new_order(stored, StorageLocation::Shelf, now);
+        let stored = StoredOrder {
+            order,
+            placed_at,
+            location: target.to_string(),
+        };
+        
+        self.orders.insert(order_id.clone(), stored);
+        self.log_action(&order_id, PLACE, target, placed_at);
     }
 
     pub fn pickup_order(&mut self, order_id: &str) -> bool {
-        let now = Instant::now();
-        let mut stored = match self.orders.remove(order_id) {
-            Some(order) => order,
-            None => return false,
-        };
-
-        let location = stored.location;
-        self.remove_from_location(location, order_id);
-        stored.update_remaining(now);
-
-        if stored.is_expired() {
-            self.log_action(ActionKind::Discard, order_id, location);
-            false
+        let pickup_time = SystemTime::now();
+        
+        if let Some(stored) = self.orders.remove(order_id) {
+            // Remove from storage location
+            self.remove_from_location(&stored.location, order_id);
+            
+            // Check if expired
+            if self.is_expired(&stored, pickup_time) {
+                self.log_action(order_id, DISCARD, &stored.location, pickup_time);
+                false
+            } else {
+                self.log_action(order_id, PICKUP, &stored.location, pickup_time);
+                true
+            }
         } else {
-            self.log_action(ActionKind::Pickup, order_id, location);
-            true
+            false
         }
     }
 
@@ -178,115 +96,127 @@ impl Kitchen {
         self.actions.clone()
     }
 
-    fn has_capacity(&self, location: StorageLocation) -> bool {
-        self.location_len(location) < location.capacity()
-    }
-
-    fn location_len(&self, location: StorageLocation) -> usize {
-        match location {
-            StorageLocation::Heater => self.heater.len(),
-            StorageLocation::Cooler => self.cooler.len(),
-            StorageLocation::Shelf => self.shelf.len(),
-        }
-    }
-
-    fn insert_new_order(
-        &mut self,
-        mut stored: StoredOrder,
-        location: StorageLocation,
-        now: Instant,
-    ) {
-        stored.set_location(location, now);
-        let score = if location == StorageLocation::Shelf {
-            Some(stored.shelf_score())
-        } else {
-            None
-        };
-        let id = stored.order.id.clone();
-
-        self.orders.insert(id.clone(), stored);
-        self.location_mut(location).push(id.clone());
-        if let Some(score) = score {
-            self.push_shelf_entry(id.clone(), score);
-        }
-        self.log_action(ActionKind::Place, &id, location);
-    }
-
-    fn try_move_from_shelf(&mut self, now: Instant) -> bool {
-        let candidate = self.shelf.iter().position(|id| match self.orders.get(id) {
-            Some(order) => {
-                let ideal = order.ideal_location();
-                ideal != StorageLocation::Shelf && self.has_capacity(ideal)
+    fn try_move_from_shelf(&mut self) -> bool {
+        for i in 0..self.shelf.len() {
+            let order_id = &self.shelf[i];
+            if let Some(stored) = self.orders.get(order_id) {
+                let can_move = match stored.order.temp.as_str() {
+                    HOT if self.heater.len() < 6 => Some(HEATER),
+                    COLD if self.cooler.len() < 6 => Some(COOLER),
+                    _ => None,
+                };
+                
+                if let Some(target) = can_move {
+                    let order_id = self.shelf.remove(i);
+                    if let Some(mut stored) = self.orders.remove(&order_id) {
+                        stored.location = target.to_string();
+                        match target {
+                            HEATER => self.heater.push(order_id.clone()),
+                            COOLER => self.cooler.push(order_id.clone()),
+                            _ => unreachable!(),
+                        }
+                        self.orders.insert(order_id.clone(), stored);
+                        self.log_action(&order_id, MOVE, target, SystemTime::now());
+                        return true;
+                    }
+                }
             }
-            None => false,
-        });
-
-        let idx = match candidate {
-            Some(i) => i,
-            None => return false,
-        };
-
-        let id = self.shelf.remove(idx);
-        if let Some(mut stored) = self.orders.remove(&id) {
-            let target = stored.ideal_location();
-            stored.set_location(target, now);
-            self.location_mut(target).push(id.clone());
-            self.orders.insert(id.clone(), stored);
-            self.log_action(ActionKind::Move, &id, target);
-            true
-        } else {
-            false
         }
+        false
     }
 
-    fn discard_worst(&mut self, now: Instant) {
-        while let Some(Reverse(entry)) = self.shelf_priorities.pop() {
-            match self.orders.remove(&entry.id) {
-                Some(mut stored) if stored.location == StorageLocation::Shelf => {
-                    stored.update_remaining(now);
-                    self.remove_from_location(StorageLocation::Shelf, &entry.id);
-                    self.log_action(ActionKind::Discard, &entry.id, StorageLocation::Shelf);
-                    return;
-                }
-                Some(stored) => {
-                    // Another worker moved the order, so skip this stale heap entry.
-                    self.orders.insert(entry.id.clone(), stored);
-                }
-                None => continue,
+    fn discard_worst_from_shelf(&mut self) {
+        if let Some(worst_idx) = self.find_worst_shelf_order() {
+            let order_id = self.shelf.remove(worst_idx);
+            if let Some(stored) = self.orders.remove(&order_id) {
+                self.log_action(&order_id, DISCARD, &stored.location, SystemTime::now());
             }
         }
     }
 
-    fn push_shelf_entry(&mut self, id: String, score: f64) {
-        self.sequence += 1;
-        self.shelf_priorities.push(Reverse(ShelfEntry {
-            score,
-            seq: self.sequence,
-            id,
-        }));
+    fn find_worst_shelf_order(&self) -> Option<usize> {
+        if self.shelf.is_empty() { return None; }
+        
+        let mut worst_idx = 0;
+        let mut worst_score = f64::MAX;
+        
+        for (i, order_id) in self.shelf.iter().enumerate() {
+            if let Some(stored) = self.orders.get(order_id) {
+                let score = self.calculate_score(stored);
+                if score < worst_score {
+                    worst_score = score;
+                    worst_idx = i;
+                }
+            }
+        }
+        Some(worst_idx)
     }
 
-    fn location_mut(&mut self, location: StorageLocation) -> &mut Vec<String> {
+    fn calculate_score(&self, stored: &StoredOrder) -> f64 {
+        let elapsed = SystemTime::now().duration_since(stored.placed_at).unwrap_or_default().as_secs_f64();
+        let decay_rate = if stored.location == SHELF && stored.order.temp != ROOM { 2.0 } else { 1.0 };
+        let remaining = (stored.order.freshness as f64) - (elapsed * decay_rate);
+        remaining.max(0.0) / (stored.order.price as f64 + 1.0)
+    }
+
+    fn is_expired(&self, stored: &StoredOrder, current_time: SystemTime) -> bool {
+        let elapsed = current_time.duration_since(stored.placed_at).unwrap_or_default().as_secs_f64();
+        let decay_rate = if stored.location == SHELF && stored.order.temp != ROOM { 2.0 } else { 1.0 };
+        let remaining = (stored.order.freshness as f64) - (elapsed * decay_rate);
+        remaining <= 0.0
+    }
+
+    fn remove_from_location(&mut self, location: &str, order_id: &str) {
         match location {
-            StorageLocation::Heater => &mut self.heater,
-            StorageLocation::Cooler => &mut self.cooler,
-            StorageLocation::Shelf => &mut self.shelf,
+            HEATER => self.heater.retain(|id| id != order_id),
+            COOLER => self.cooler.retain(|id| id != order_id),
+            SHELF => self.shelf.retain(|id| id != order_id),
+            _ => {}
         }
     }
 
-    fn remove_from_location(&mut self, location: StorageLocation, order_id: &str) {
-        let list = self.location_mut(location);
-        if let Some(pos) = list.iter().position(|id| id == order_id) {
-            list.remove(pos);
-        }
-    }
-
-    fn log_action(&mut self, kind: ActionKind, id: &str, target: StorageLocation) {
-        let action = Action::new(kind, id, target);
-        println!(
-            "[{}] {}: {} -> {}",
-            action.timestamp, action.action, action.id, action.target
-        );
+    fn log_action(&mut self, order_id: &str, action: &str, target: &str, timestamp: SystemTime) {
+        let action = Action::new(order_id, action, target, timestamp);
+        println!("[{}] {}: {} -> {}", action.timestamp, action.action, action.id, action.target);
         self.actions.push(action);
     }
+}
+
+pub fn run_simulation(orders: Vec<Order>, rate: Duration, min: Duration, max: Duration) -> Vec<Action> {
+    let kitchen = Arc::new(Mutex::new(Kitchen::new()));
+    let mut handles = vec![];
+
+    // Schedule both placement and pickup for each order
+    for (i, order) in orders.into_iter().enumerate() {
+        let order_id = order.id.clone();
+        
+        // Place order after i * rate delay
+        let place_delay = rate * i as u32;
+        let pickup_delay = place_delay + Duration::from_millis(
+            rand::rng().random_range(min.as_millis()..=max.as_millis()) as u64
+        );
+        
+        // Placement thread
+        let kitchen_place = Arc::clone(&kitchen);
+        let handle = thread::spawn(move || {
+            thread::sleep(place_delay);
+            kitchen_place.lock().unwrap().place_order(order);
+        });
+        handles.push(handle);
+        
+        // Pickup thread - scheduled relative to placement time
+        let kitchen_pickup = Arc::clone(&kitchen);
+        let handle = thread::spawn(move || {
+            thread::sleep(pickup_delay);
+            kitchen_pickup.lock().unwrap().pickup_order(&order_id);
+        });
+        handles.push(handle);
+    }
+
+    // Wait for all operations
+    for handle in handles {
+        let _ = handle.join();
+    }
+
+    kitchen.lock().unwrap().get_actions()
 }

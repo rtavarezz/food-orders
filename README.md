@@ -1,22 +1,23 @@
-# Food Order Fulfillment System
+# README
 
-## Build and Run
+Author: `rtavarezz (Ricardo Tavarez)
 
-```bash
-cargo build --release
-cargo run --release YOUR_AUTH_TOKEN [--rate 500] [--pickup-min 4000] [--pickup-max 8000]
+## How to run
+
+The `Dockerfile` defines a self-contained Rust reference environment.
+Build and run the program using [Docker](https://docs.docker.com/get-started/get-docker/):
+```
+$ docker build -t challenge .
+$ docker run --rm -it challenge --auth=<token>
+```
+If rust `1.89` or later is locally installed, run the program directly for convenience:
+```
+$ cargo run -- --auth=<your token>
 ```
 
-`--rate` controls the delay (in ms) between placements. `--pickup-min` and
-`--pickup-max` specify the closed interval (also ms) from placement to pickup
-selection. Defaults match the challenge description.
-
-## Discard Policy
+## Discard criteria
 
 When the shelf is full, orders are discarded based on the lowest score where:
-
 **Score = remaining_freshness / (price + 1)**
 
-Remaining freshness is continuously updated as orders move between locations.
-The shelf keeps a binary heap of these scores so the worst candidate can be
-evicted in logarithmic time even under concurrent traffic.
+This prioritizes keeping orders that are both fresher and more valuable. Uses linear scan for simplicity given the small shelf size (max 12 items).
